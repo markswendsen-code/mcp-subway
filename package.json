@@ -1,6 +1,6 @@
 {
   "name": "@striderlabs/mcp-subway",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP server connector for Subway restaurants — find locations, browse menus, build and place orders via order.subway.com",
   "main": "dist/index.js",
   "bin": {

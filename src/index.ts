@@ -164,10 +164,15 @@ const TOOLS: Tool[] = [
   {
     name: "checkout",
     description:
-      "Proceed to checkout and complete the order. Requires a logged-in account with a saved payment method.",
+      "Place the current Subway order and pay. This charges money and is irreversible. Requires a logged-in account with a saved payment method. Returns a preview unless confirm=true; with confirm=true it actually places the order and reports the real confirmation number, or fails loudly if none is found.",
     inputSchema: {
       type: "object",
       properties: {
+        confirm: {
+          type: "boolean",
+          description:
+            "Must be set to true to actually place the order and pay. When false or omitted, returns a preview and does NOT place the order or launch a browser.",
+        },
         tip_percentage: {
           type: "number",
           description: "Tip percentage for delivery orders (0-30)",
@@ -721,9 +726,24 @@ async function getCart(): Promise<string> {
 }
 
 async function checkout(args: {
+  confirm?: boolean;
   tip_percentage?: number;
   special_instructions?: string;
 }): Promise<string> {
+  // CONFIRM GATE: short-circuit BEFORE any browser launch / network / mutation.
+  if (args.confirm !== true) {
+    return JSON.stringify({
+      success: false,
+      preview: true,
+      action: "checkout",
+      message:
+        "PREVIEW ONLY \u2014 no order was placed and no browser was launched. Calling checkout will place the current Subway cart as a real, paid order using your saved payment method. To actually place the order, call checkout again with confirm=true.",
+      tip_percentage: args.tip_percentage,
+      special_instructions: args.special_instructions,
+      next_step: "Re-run with { confirm: true } to place the order.",
+    });
+  }
+
   const p = await getPage();
 
   // Ensure logged in
@@ -803,14 +823,81 @@ async function checkout(args: {
     return { total, pickupTime };
   });
 
-  return JSON.stringify({
-    status: "ready_to_place",
-    summary,
-    message:
-      "Order is ready. To actually place the order, a saved payment method is required and the final 'Place Order' button must be clicked. Current page: " +
-      p.url(),
-    current_url: p.url(),
-  });
+  // confirm === true: actually place the order.
+  try {
+    const placed = await p.evaluate(() => {
+      const candidates = document.querySelectorAll(
+        'button[class*="place-order"], button[class*="PlaceOrder"], button[data-testid*="place-order"], button[class*="submit-order"], button[type="submit"]'
+      );
+      for (const btn of candidates) {
+        const text = (btn.textContent || "").toLowerCase();
+        if (text.includes("place order") || text.includes("pay") || text.includes("submit order") || text.includes("complete order")) {
+          (btn as HTMLElement).click();
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (!placed) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        error:
+          "Could not find a 'Place Order' button on the checkout page, so no order was placed. Verify your cart and complete the order on the official site (order.subway.com).",
+        current_url: p.url(),
+      });
+    }
+
+    // Wait for confirmation page and read a REAL confirmation number.
+    try {
+      await p.waitForSelector(
+        '[class*="confirmation"], [class*="Confirmation"], [class*="order-number"], [class*="OrderNumber"], [class*="order-confirmed"]',
+        { timeout: 30000 }
+      );
+    } catch {
+      // fall through to extraction attempt
+    }
+
+    const confirmation = await p.evaluate(() => {
+      const sel =
+        document.querySelector(
+          '[class*="order-number"], [class*="OrderNumber"], [class*="confirmation-number"], [class*="ConfirmationNumber"]'
+        )?.textContent?.trim() || "";
+      // Try to pull an order/confirmation number out of the page text.
+      const bodyText = document.body?.innerText || "";
+      const m = bodyText.match(/(?:order|confirmation)\s*#?\s*[:]?\s*([A-Z0-9-]{4,})/i);
+      return sel || (m ? m[1] : "");
+    });
+
+    if (!confirmation) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        error:
+          "Order may or may not have been placed: no real confirmation number was found on the page. Do NOT assume the order succeeded \u2014 verify on the official Subway site/app (order.subway.com) before re-trying.",
+        current_url: p.url(),
+      });
+    }
+
+    return JSON.stringify({
+      success: true,
+      confirmation_number: confirmation,
+      summary,
+      current_url: p.url(),
+      message: "Order placed. Confirmation number read from the order confirmation page.",
+    });
+  } catch (e) {
+    return JSON.stringify({
+      success: false,
+      isError: true,
+      error:
+        "Error while placing the order: " +
+        (e as Error).message +
+        ". The order may or may not have been placed \u2014 verify on the official Subway site/app before re-trying.",
+      current_url: p.url(),
+    });
+  }
 }
 
 async function getOrderHistory(args: { limit?: number }): Promise<string> {
@@ -942,7 +1029,7 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<st
     case "get_cart":
       return getCart();
     case "checkout":
-      return checkout(args as { tip_percentage?: number; special_instructions?: string });
+      return checkout(args as { confirm?: boolean; tip_percentage?: number; special_instructions?: string });
     case "get_order_history":
       return getOrderHistory(args as { limit?: number });
     case "get_rewards":
